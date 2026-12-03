@@ -1,6 +1,11 @@
 #!/bin/sh
 set -eu
 
+# The standalone CLT SDK can omit SwiftUI macro plugins; prefer the full Xcode toolchain.
+if [ -z "${DEVELOPER_DIR:-}" ] && [ -d /Applications/Xcode.app/Contents/Developer ]; then
+    export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+fi
+
 install_dir=${1:-"$HOME/Applications"}
 app_path="$install_dir/Paseo Pet.app"
 script_dir=$(CDPATH= cd "$(dirname "$0")" && pwd)
@@ -66,6 +71,8 @@ trap 'exit 1' HUP INT TERM
 install -d "$staged_app/Contents/MacOS" "$staged_app/Contents/Resources"
 install -m 755 "$bin_dir/PaseoPet" "$staged_app/Contents/MacOS/PaseoPet"
 install -m 644 "$script_dir/Assets/AppIcon.icns" "$staged_app/Contents/Resources/AppIcon.icns"
+install -m 644 "$script_dir/Sources/PaseoPet/Resources/codex.webp" "$staged_app/Contents/Resources/codex.webp"
+install -m 644 "$script_dir/LICENSES/Codex-assets.md" "$staged_app/Contents/Resources/Codex-assets.md"
 
 cat > "$staged_app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

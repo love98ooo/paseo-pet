@@ -1,148 +1,147 @@
 import AppKit
 
-final class PetWindow: NSWindow {
+final class PetWindow: NSPanel {
     let spriteView: SpriteView
     var onDragStart: (() -> Void)?
     var onDragDelta: ((CGFloat) -> Void)?
     var onDragEnd: (() -> Void)?
     var onClick: (() -> Void)?
     var onRightClick: ((NSPoint) -> Void)?
-    private var lastDragX: CGFloat = 0
-    private var lastDragY: CGFloat = 0
-    private var didDrag = false
-    // Codex drag physics: samples within a 160ms window, velocity clamped 320–1600 px/s
-    private struct DragSample { let x: CGFloat; let y: CGFloat; let time: TimeInterval }
-    private var dragSamples: [DragSample] = []
+    private var dragState = PetDragState()
+    private var mouseUpMonitors: [Any] = []
+    private var snapTimer: Timer?
+    private var snapMotion: PetSnapMotion?
+    private var lastSnapTime: TimeInterval = 0
 
-    init() {
-        let frame = NSRect(x: 0, y: 0, width: 192, height: 208)
+    init(petSize: CGSize = CGSize(width: 112, height: 121)) {
+        let frame = NSRect(origin: .zero, size: petSize)
         spriteView = SpriteView(frame: frame)
-
-        super.init(
-            contentRect: frame,
-            styleMask: [.borderless],
-            backing: .buffered,
-            defer: false
-        )
-
+        super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         isOpaque = false
         backgroundColor = .clear
         level = .statusBar
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         isMovableByWindowBackground = false
         hasShadow = false
+        hidesOnDeactivate = false
+        becomesKeyOnlyIfNeeded = true
         contentView = spriteView
-
         BoundsStore.restore(window: self)
-        if self.frame.origin == .zero {
-            if let screen = NSScreen.main {
-                let area = screen.visibleFrame
-                // Default: top-right corner (Codex "top-end" placement)
-                setFrameOrigin(NSPoint(
-                    x: area.maxX - frame.width - 16,
-                    y: area.maxY - frame.height - 16
-                ))
-            }
+        if self.frame.origin == .zero, let area = NSScreen.main?.visibleFrame {
+            setFrameOrigin(NSPoint(x: area.maxX - frame.width - 24, y: area.minY + 24))
         }
     }
-
     func loadPet(_ pet: PetEntry) {
         spriteView.loadSpritesheet(path: pet.spritesheetPath, rows: pet.rows)
+        spriteView.setAccessibilityElement(true)
+        spriteView.setAccessibilityRole(.image)
+        spriteView.setAccessibilityLabel("\(pet.displayName) desktop companion")
     }
+    // BoundsStore owns the pet's edge rules; AppKit's proposed-frame constraint would pin it at the seam.
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 
     override func mouseDown(with event: NSEvent) {
+        cancelSnap()
+        cancelDrag()
+        let point = screenPoint(for: event)
+        if event.modifierFlags.contains(.control) { onRightClick?(point); return }
+        dragState.begin(at: point, windowOrigin: frame.origin)
+        spriteView.beginPointerCapture()
+        // A mouse-up delivered elsewhere means this panel no longer tracks the drag.
+        if let monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp, handler: { [weak self] event in
+            if let self, event.window !== self { self.cancelDrag() }
+            return event
+        }) {
+            mouseUpMonitors.append(monitor)
+        }
+        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseUp, handler: { [weak self] _ in
+            self?.cancelDrag()
+        }) {
+            mouseUpMonitors.append(monitor)
+        }
         onDragStart?()
-        let loc = NSEvent.mouseLocation
-        lastDragX = loc.x
-        lastDragY = loc.y
-        didDrag = false
-        dragSamples = [DragSample(x: loc.x, y: loc.y, time: ProcessInfo.processInfo.systemUptime)]
-        super.mouseDown(with: event)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        let loc = NSEvent.mouseLocation
-        let now = ProcessInfo.processInfo.systemUptime
-        let dx = loc.x - lastDragX
-        let dy = loc.y - lastDragY
-        lastDragX = loc.x
-        lastDragY = loc.y
-        dragSamples.append(DragSample(x: loc.x, y: loc.y, time: now))
-        // Codex: keep only samples within the last 160ms
-        dragSamples.removeAll { now - $0.time > 0.160 }
-        if abs(dx) >= 4 || abs(dy) >= 4 { didDrag = true }
-        if didDrag {
-            setFrameOrigin(NSPoint(x: frame.minX + dx, y: frame.minY + dy))
-        }
-        onDragDelta?(dx)
-        super.mouseDragged(with: event)
+        spriteView.moveCapturedPointer()
+        guard let movement = dragState.move(to: screenPoint(for: event)) else { return }
+        BoundsStore.place(window: self, at: movement.origin, isDragging: true)
+        onDragDelta?(movement.horizontalDelta)
     }
 
     override func mouseUp(with event: NSEvent) {
+        let point = screenPoint(for: event)
+        guard let release = dragState.release(at: point) else { return }
+        let shouldSnap = event.modifierFlags.contains(.option)
+        if case .drag(let origin) = release {
+            let display = BoundsStore.place(window: self, at: origin, isDragging: shouldSnap)
+            if !shouldSnap { BoundsStore.save(window: self, on: display) }
+        }
+        endPointerCapture(at: point)
+        if release == .click { onClick?() }
+        else if shouldSnap { startSnap(at: point) }
+    }
+
+    override func cancelOperation(_ sender: Any?) { cancelDrag() }
+
+    override func orderOut(_ sender: Any?) {
+        cancelSnap()
+        cancelDrag()
+        super.orderOut(sender)
+    }
+
+    override func rightMouseDown(with event: NSEvent) { onRightClick?(screenPoint(for: event)) }
+
+    private func cancelDrag() {
+        guard dragState.cancel() else { return }
+        endPointerCapture(at: NSEvent.mouseLocation)
+    }
+
+    private func endPointerCapture(at point: NSPoint) {
+        for monitor in mouseUpMonitors { NSEvent.removeMonitor(monitor) }
+        mouseUpMonitors.removeAll()
+        spriteView.endPointerCapture(at: point)
         onDragEnd?()
-        BoundsStore.save(window: self)
-        if didDrag {
-            applySpringRelease()
-        } else {
-            onClick?()
-        }
-        super.mouseUp(with: event)
     }
 
-    override func rightMouseDown(with event: NSEvent) {
-        onRightClick?(NSEvent.mouseLocation)
+    private func startSnap(at pointer: CGPoint) {
+        let screens = NSScreen.screens
+        let displays = screens.map { PetDragGeometry.Display(bounds: $0.frame, workArea: $0.visibleFrame) }
+        guard let index = PetDragGeometry.placement(for: CGRect(origin: pointer, size: .zero), on: displays, isDragging: true)?.displayIndex else { return }
+        let screen = screens[index]
+        snapMotion = PetSnapMotion(origin: frame.origin, target: PetSnapMotion.target(pointer: pointer, petSize: frame.size, display: displays[index]))
+        lastSnapTime = ProcessInfo.processInfo.systemUptime
+        let displayID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+        let refreshRate = displayID.flatMap { CGDisplayCopyDisplayMode($0)?.refreshRate } ?? 0
+        let timer = Timer(timeInterval: 1 / (refreshRate > 0 ? refreshRate : 60), repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.advanceSnap() }
+        }
+        snapTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
-    // Codex orb physics: velocity from last two samples ≥4px apart within the 160ms window,
-    // clamped to 1600 px/s, sub-320 px/s treated as no release impulse (×3 on dispatch).
-    private func releaseVelocity() -> (x: CGFloat, y: CGFloat)? {
-        guard let last = dragSamples.last else { return nil }
-        // Find the most recent earlier sample at least 4px away from the last one
-        var anchor: DragSample?
-        for s in dragSamples.dropLast().reversed() {
-            if abs(last.x - s.x) >= 4 || abs(last.y - s.y) >= 4 {
-                anchor = s
-                break
-            }
+    private func advanceSnap() {
+        guard var motion = snapMotion else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let origin = motion.step(milliseconds: (now - lastSnapTime) * 1000)
+        lastSnapTime = now
+        snapMotion = motion
+        // Codex constrains the rendered frame here, then restores the unrounded spring anchor.
+        let display = BoundsStore.place(window: self, at: origin, isDragging: false)
+        onDragDelta?(0)
+        if motion.isFinished {
+            cancelSnap()
+            BoundsStore.save(window: self, on: display)
         }
-        guard let a = anchor else { return nil }
-        let dt = CGFloat(max(last.time - a.time, 0.008))
-        var vx = (last.x - a.x) / dt
-        var vy = (last.y - a.y) / dt
-        let speed = sqrt(vx * vx + vy * vy)
-        guard speed >= 320 else { return nil }
-        if speed > 1600 {
-            let scale: CGFloat = 1600 / speed
-            vx *= scale
-            vy *= scale
-        }
-        return (x: vx, y: vy)
     }
 
-    private func applySpringRelease() {
-        guard let v = releaseVelocity() else { return }
-        let vx = v.x * 3
-        let vy = v.y * 3
-        let speed = sqrt(vx * vx + vy * vy)
+    private func cancelSnap() {
+        snapTimer?.invalidate()
+        snapTimer = nil
+        snapMotion = nil
+    }
 
-        let overshoot: CGFloat = min(speed * 0.02, 24)
-        let dirX = vx / speed
-        let dirY = vy / speed
-        let origin = frame.origin
-        let bounceTarget = NSPoint(x: origin.x + dirX * overshoot, y: origin.y + dirY * overshoot)
-
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.15
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            self.animator().setFrameOrigin(bounceTarget)
-        }, completionHandler: {
-            MainActor.assumeIsolated {
-                NSAnimationContext.runAnimationGroup({ ctx in
-                    ctx.duration = 0.2
-                    ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                    self.animator().setFrameOrigin(origin)
-                })
-            }
-        })
+    private func screenPoint(for event: NSEvent) -> NSPoint {
+        event.window === self ? convertPoint(toScreen: event.locationInWindow) : NSEvent.mouseLocation
     }
 }

@@ -1,52 +1,39 @@
 import AppKit
-import CoreGraphics
+
+// Quid:iN chooses a semantic target; the ordinary desktop pointer is not a gaze source.
+struct PetGazeTargets {
+    var quickChatCaret: CGPoint?
+    var replyCaret: CGPoint?
+    var computerUseCursor: CGPoint?
+    var activePoint: CGPoint? { quickChatCaret ?? replyCaret ?? computerUseCursor }
+
+    static func angleIndex(petFrame: CGRect, point: CGPoint?, rows: Int) -> Int? {
+        guard rows == 11, let point else { return nil }
+        let dx = point.x - petFrame.midX
+        let dy = point.y - petFrame.midY // AppKit screen coordinates point up.
+        guard hypot(dx, dy) > 1 else { return nil }
+        let angle = (atan2(dx, dy) * 180 / .pi + 360).truncatingRemainder(dividingBy: 360)
+        return Int((angle / 22.5).rounded()) % 16
+    }
+}
 
 @MainActor
 final class LookTracker {
-    private let petWindow: PetWindow
+    private weak var petWindow: PetWindow?
     private let rows: Int
     private let onLook: (Int?) -> Void
-    private var timer: DispatchSourceTimer?
-    private let deadzone: CGFloat = 10
+    private var isActive = false
+    var targets = PetGazeTargets() { didSet { refresh() } }
 
     init(petWindow: PetWindow, rows: Int, onLook: @escaping (Int?) -> Void) {
         self.petWindow = petWindow
         self.rows = rows
         self.onLook = onLook
     }
-
-    func start() {
-        guard rows >= 11 else { return }
-        let t = DispatchSource.makeTimerSource(queue: .main)
-        t.schedule(deadline: .now(), repeating: .milliseconds(100))
-        t.setEventHandler { [weak self] in self?.poll() }
-        t.resume()
-        timer = t
-    }
-
-    func stop() {
-        timer?.cancel()
-        timer = nil
-    }
-
-    private func poll() {
-        let mouseLocation = NSEvent.mouseLocation
-        let windowFrame = petWindow.frame
-        let centerX = windowFrame.midX
-        let centerY = windowFrame.midY
-
-        let dx = mouseLocation.x - centerX
-        // macOS y is flipped (0 at bottom), so dy = mouseY - centerY is already "up is positive"
-        let dy = mouseLocation.y - centerY
-
-        if sqrt(dx * dx + dy * dy) <= deadzone {
-            onLook(nil)
-            return
-        }
-
-        // atan2(dx, dy) gives clockwise-from-north in macOS coords (y-up)
-        let angle = (atan2(dx, dy) * (180.0 / .pi) + 360).truncatingRemainder(dividingBy: 360)
-        let index = Int((angle / 22.5).rounded()) % 16
-        onLook(index)
+    func start() { isActive = true; refresh() }
+    func stop() { isActive = false; onLook(nil) }
+    func refresh() {
+        guard isActive, let petWindow else { return }
+        onLook(PetGazeTargets.angleIndex(petFrame: petWindow.frame, point: targets.activePoint, rows: rows))
     }
 }

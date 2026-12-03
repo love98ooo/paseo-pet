@@ -10,37 +10,41 @@ enum BoundsStore {
         let displayId: UInt32
     }
 
-    static func save(window: NSWindow) {
-        guard let screen = window.screen ?? NSScreen.main else { return }
-        let displayId = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32 ?? 0
-        let bounds = SavedBounds(x: window.frame.origin.x, y: window.frame.origin.y, displayId: displayId)
+    static func save(window: NSWindow, on screen: NSScreen?) {
+        guard let screen else { return }
+        let bounds = SavedBounds(x: window.frame.origin.x, y: window.frame.origin.y, displayId: id(of: screen))
         if let data = try? JSONEncoder().encode(bounds) {
             UserDefaults.standard.set(data, forKey: key)
         }
     }
 
     static func clamp(window: NSWindow) {
-        guard let screen = window.screen ?? NSScreen.main else { return }
-        let area = screen.visibleFrame
-        window.setFrameOrigin(NSPoint(
-            x: max(area.minX, min(window.frame.minX, area.maxX - window.frame.width)),
-            y: max(area.minY, min(window.frame.minY, area.maxY - window.frame.height))
-        ))
+        place(window: window, at: window.frame.origin, isDragging: false)
+    }
+
+    @discardableResult
+    static func place(window: NSWindow, at origin: NSPoint, isDragging: Bool) -> NSScreen? {
+        let screens = NSScreen.screens
+        let requested = NSRect(origin: origin, size: window.frame.size)
+        let placement = PetDragGeometry.placement(for: requested, on: screens.map(display), isDragging: isDragging)
+        window.setFrameOrigin(placement?.origin ?? origin)
+        return placement.map { screens[$0.displayIndex] }
     }
 
     static func restore(window: NSWindow) {
         guard let data = UserDefaults.standard.data(forKey: key),
               let bounds = try? JSONDecoder().decode(SavedBounds.self, from: data) else { return }
 
-        let targetScreen = NSScreen.screens.first { screen in
-            let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32 ?? 0
-            return id == bounds.displayId
-        } ?? NSScreen.main
+        guard let screen = NSScreen.screens.first(where: { id(of: $0) == bounds.displayId }) ?? NSScreen.main else { return }
+        let requested = NSRect(origin: NSPoint(x: bounds.x, y: bounds.y), size: window.frame.size)
+        window.setFrameOrigin(PetDragGeometry.boundedOrigin(for: requested, on: display(screen)))
+    }
 
-        guard let screen = targetScreen else { return }
-        let area = screen.visibleFrame
-        let x = max(area.minX, min(bounds.x, area.maxX - window.frame.width))
-        let y = max(area.minY, min(bounds.y, area.maxY - window.frame.height))
-        window.setFrameOrigin(NSPoint(x: x, y: y))
+    private static func id(of screen: NSScreen) -> UInt32 {
+        screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32 ?? 0
+    }
+
+    private static func display(_ screen: NSScreen) -> PetDragGeometry.Display {
+        PetDragGeometry.Display(bounds: screen.frame, workArea: screen.visibleFrame)
     }
 }

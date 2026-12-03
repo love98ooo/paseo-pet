@@ -1,6 +1,5 @@
-// Portions adapted from OpenPetsKit.
-// MIT License — Copyright (c) 2026 OpenPets contributors.
-
+// Message model derived from OpenPetsKit (MIT, Copyright 2026 OpenPets contributors).
+// Layout and rendering reimplemented against the Codex reference listed in docs/codex-reference.md.
 import AppKit
 import SwiftUI
 
@@ -14,20 +13,17 @@ struct PermissionNotification {
 }
 
 enum SessionStatus: Int, Comparable {
-    case waiting = 0, failed = 1, review = 2, running = 3, idle = 4
-
+    case waiting = 0, failed = 1, running = 2, review = 3, idle = 4
     static func < (lhs: SessionStatus, rhs: SessionStatus) -> Bool { lhs.rawValue < rhs.rawValue }
-
     var indicator: PetBubbleIndicator {
         switch self {
-        case .waiting: return .waiting
-        case .failed: return .attention
-        case .review: return .success
-        case .running: return .working
-        case .idle: return .none
+        case .waiting: .waiting
+        case .failed: .attention
+        case .review: .success
+        case .running: .working
+        case .idle: .none
         }
     }
-
 }
 
 struct SessionNotification: Identifiable {
@@ -36,11 +32,13 @@ struct SessionNotification: Identifiable {
     var title: String
     var subtitle: String?
     var status: SessionStatus
+    var turnKey: String = ""
+    var updatedAt: Date? = nil
+    var sortAt: Date? = nil
 }
 
 struct PetBubbleAction: Identifiable {
     enum Tone { case normal, primary, danger }
-
     let id: String
     let label: String
     var tone: Tone = .normal
@@ -55,736 +53,744 @@ struct PetBubble {
     var actionsRequireHover = true
     var detailLineLimit: Int? = 2
     var onActivate: (() -> Void)?
+    var onReply: (@MainActor (String) async throws -> Void)? = nil
+    var turnKey: String = ""
+    var errorMessage: String? = nil
+    var isPerformingAction: Bool = false
+
+    var hasRequestActions: Bool { !actionsRequireHover && !actions.isEmpty }
 }
 
 enum PetBubbleIndicator: Equatable {
     case none, working, waiting, review, success, attention
-
     var priority: Int {
         switch self {
-        case .waiting: return 0
-        case .attention: return 1
-        case .review, .success: return 2
-        case .working: return 3
-        case .none: return 4
+        case .waiting: 0
+        case .attention: 1
+        case .working: 2
+        case .review, .success: 3
+        case .none: 4
         }
     }
 }
 
 enum MessageStackMode: Int {
-    case collapsed = 1
-    case stacked = 2
-    case expanded = 3
-
-    var afterInteractionButton: MessageStackMode {
-        self == .stacked ? .collapsed : .stacked
-    }
-
-#if DEBUG
-    static func assertInteractionButtonTransitions() {
-        assert(MessageStackMode.collapsed.afterInteractionButton == .stacked)
-        assert(MessageStackMode.stacked.afterInteractionButton == .collapsed)
-        assert(MessageStackMode.expanded.afterInteractionButton == .stacked)
-    }
-#endif
+    case collapsed = 1, stacked = 2, expanded = 3
+    var afterInteractionButton: Self { self == .stacked ? .collapsed : .stacked }
 }
 
 struct PetMessage: Identifiable {
     var id: String { threadId }
     let threadId: String
     var bubble: PetBubble
+    var replyTarget: PetReplyTarget { .init(threadId: threadId, turnKey: bubble.turnKey) }
 }
 
 struct PetMessageStack {
-    static let visibleLimit = 4
     private(set) var orderedThreadIds: [String] = []
     private var bubblesByThreadId: [String: PetBubble] = [:]
-
     var activeMessages: [PetMessage] {
         orderedThreadIds.compactMap { id in
             bubblesByThreadId[id].map { PetMessage(threadId: id, bubble: $0) }
         }
     }
-    var activeCount: Int { activeMessages.count }
-
+    var activeCount: Int { bubblesByThreadId.count }
     mutating func setBubble(_ bubble: PetBubble, threadId: String) {
         if bubblesByThreadId[threadId] == nil { orderedThreadIds.append(threadId) }
         bubblesByThreadId[threadId] = bubble
     }
-
     mutating func clearBubble(threadId: String) {
         bubblesByThreadId[threadId] = nil
         orderedThreadIds.removeAll { $0 == threadId }
     }
-
-    func visibleMessages(limit: Int = visibleLimit) -> [PetMessage] {
-        Array(activeMessages.enumerated()
-            .sorted {
-                let lhs = $0.element.bubble.indicator.priority
-                let rhs = $1.element.bubble.indicator.priority
-                return lhs == rhs ? $0.offset < $1.offset : lhs < rhs
-            }
-            .prefix(max(0, limit))
-            .map(\.element))
+    func visibleMessages(limit: Int = .max) -> [PetMessage] {
+        Array(activeMessages.enumerated().sorted {
+            let lhs = $0.element.bubble.indicator.priority
+            let rhs = $1.element.bubble.indicator.priority
+            return lhs == rhs ? $0.offset < $1.offset : lhs < rhs
+        }.prefix(max(0, limit)).map(\.element))
     }
-
-#if DEBUG
-    static func assertPriorityOrdering() {
-        func bubble(_ indicator: PetBubbleIndicator) -> PetBubble {
-            PetBubble(title: "test", indicator: indicator)
-        }
-        var stack = PetMessageStack()
-        stack.setBubble(bubble(.working), threadId: "running-a")
-        stack.setBubble(bubble(.waiting), threadId: "waiting")
-        stack.setBubble(bubble(.success), threadId: "review")
-        stack.setBubble(bubble(.working), threadId: "running-b")
-        assert(stack.visibleMessages().map(\.threadId) == ["waiting", "review", "running-a", "running-b"])
-    }
-#endif
 }
 
-struct OpenPetsMessageLayout: Equatable {
-    static let cardOutset: CGFloat = 4
-    static let stackGap: CGFloat = 8
-    static let backplateReveal: CGFloat = 5
-    static let backplateWidthStep: CGFloat = 10
-    static let stackedCardWidth: CGFloat = 270
-    static let expandedCardWidth: CGFloat = 270
-    static let cornerRadius: CGFloat = 27
-    static let moreOutset: CGFloat = 4
-    static let empty = OpenPetsMessageLayout(
-        containerSize: .zero,
-        cardFrames: [],
-        backplateFrames: [],
-        moreFrame: nil,
-        moreCount: 0
-    )
+// Codex 26.1120: DBCl/hhTi stack geometry and Quid activity-pill typography.
+enum CodexPetStyle {
+    static let cardWidth: CGFloat = 330
+    static let cornerRadius: CGFloat = 32
+    static let cardGap: CGFloat = 8
+    static let petGap: CGFloat = 12
+    static let shadowOutset: CGFloat = 20
+    static let defaultPetWidth: CGFloat = 112
+    static let stackScales: [CGFloat] = [1, 0.94, 0.86]
+    static let stackOffsets: [CGFloat] = [0, 8, 16]
+    static let spring = Animation.interpolatingSpring(mass: 1, stiffness: 720, damping: 37.7)
 
-    var containerSize: CGSize
-    var cardFrames: [CGRect]
-    var backplateFrames: [CGRect]
-    var moreFrame: CGRect?
-    var moreCount: Int
-
-    @MainActor
-    static func makeMessagePanel(
-        messages: [PetMessage],
-        activeCount: Int,
-        mode: MessageStackMode,
-        isBelowPet: Bool,
-        messageAreaHeight: CGFloat
-    ) -> OpenPetsMessageLayout {
-        guard !messages.isEmpty, mode != .collapsed else { return .empty }
-        let renderedMessages = mode == .expanded ? messages : Array(messages.prefix(1))
-        let presentation: OpenPetsBubbleContentView.Presentation = mode == .expanded ? .expanded : .stacked
-        let maxWidth = mode == .expanded ? expandedCardWidth : stackedCardWidth
-        let bubbleSizes = renderedMessages.map {
-            OpenPetsBubbleContentView.size(
-                for: $0.bubble,
-                presentation: presentation,
-                maxWidth: maxWidth,
-                messageAreaHeight: messageAreaHeight
-            )
-        }
-        let width = bubbleSizes.map(\.width).max() ?? 0
-
-        if mode == .stacked, let size = bubbleSizes.first {
-            let backplateCount = min(2, max(0, activeCount - 1))
-            let frameSize = CGSize(
-                width: size.width + cardOutset * 2,
-                height: size.height + cardOutset * 2
-            )
-            let depth = CGFloat(backplateCount) * backplateReveal
-            let cardFrame = CGRect(
-                x: 0,
-                y: isBelowPet ? 0 : depth,
-                width: frameSize.width,
-                height: frameSize.height
-            )
-            let backplateFrames = stride(from: backplateCount, through: 1, by: -1).map { level in
-                let plateWidth = frameSize.width - CGFloat(level) * backplateWidthStep
-                return CGRect(
-                    x: (frameSize.width - plateWidth) / 2,
-                    y: isBelowPet
-                        ? CGFloat(level) * backplateReveal
-                        : CGFloat(backplateCount - level) * backplateReveal,
-                    width: plateWidth,
-                    height: frameSize.height
-                )
-            }
-            return OpenPetsMessageLayout(
-                containerSize: CGSize(width: frameSize.width, height: frameSize.height + depth),
-                cardFrames: [cardFrame],
-                backplateFrames: backplateFrames,
-                moreFrame: nil,
-                moreCount: 0
-            ).addingMore(count: max(0, activeCount - 1 - backplateCount), isBelowPet: isBelowPet)
-        }
-
-        var cardFrames: [CGRect] = []
-        var nextY: CGFloat = 0
-        for size in bubbleSizes {
-            cardFrames.append(CGRect(
-                x: (width - size.width) / 2,
-                y: nextY,
-                width: size.width + cardOutset * 2,
-                height: size.height + cardOutset * 2
-            ))
-            nextY += size.height + stackGap
-        }
-        let height = cardFrames.last?.maxY ?? 0
-        cardFrames = cardFrames.map {
-            CGRect(x: $0.minX, y: height - $0.maxY, width: $0.width, height: $0.height)
-        }
-        return OpenPetsMessageLayout(
-            containerSize: CGSize(width: width + cardOutset * 2, height: height),
-            cardFrames: cardFrames,
-            backplateFrames: [],
-            moreFrame: nil,
-            moreCount: 0
-        )
+    static func mascotSize(width: CGFloat?) -> CGSize {
+        guard let width else { return CGSize(width: 112, height: 121) }
+        let roundedWidth = width.isFinite ? floor(min(224, max(80, width)) + 0.5) : 112
+        return CGSize(width: roundedWidth, height: ceil(roundedWidth * 208 / 192))
     }
 
-    private func addingMore(count: Int, isBelowPet: Bool) -> OpenPetsMessageLayout {
-        guard count > 0 else { return self }
-        let text = "+\(count) more" as NSString
-        let textWidth = ceil(text.size(withAttributes: [.font: NSFont.systemFont(ofSize: 12)]).width)
-        let frameSize = CGSize(width: max(56, textWidth + 20), height: 28)
-        var result = self
-        if isBelowPet {
-            result.cardFrames = result.cardFrames.map { $0.offsetBy(dx: 0, dy: frameSize.height) }
-            result.backplateFrames = result.backplateFrames.map { $0.offsetBy(dx: 0, dy: frameSize.height) }
-            result.moreFrame = CGRect(x: result.containerSize.width - frameSize.width, y: 0, width: frameSize.width, height: frameSize.height)
-        } else {
-            result.moreFrame = CGRect(
-                x: result.containerSize.width - frameSize.width,
-                y: result.containerSize.height,
-                width: frameSize.width,
-                height: frameSize.height
-            )
-        }
-        result.containerSize.height += frameSize.height
-        result.moreCount = count
-        return result
+    static func cardHeight(_ bubble: PetBubble) -> CGFloat {
+        // Permission content keeps its own action row instead of covering the subtitle.
+        bubble.actionsRequireHover || bubble.actions.isEmpty ? 56 : 92
     }
 
-#if DEBUG
-    @MainActor
-    static func assertStackingBehavior() {
-        let messages = (0..<3).map {
-            PetMessage(threadId: "session-\($0)", bubble: PetBubble(title: "Session \($0)", indicator: .working))
-        }
-        func visualOrder(in layout: OpenPetsMessageLayout) -> [String] {
-            zip(messages, layout.cardFrames)
-                .sorted { $0.1.midY > $1.1.midY }
-                .map { $0.0.threadId }
-        }
-        let collapsed = makeMessagePanel(
-            messages: messages,
-            activeCount: 5,
-            mode: .collapsed,
-            isBelowPet: false,
-            messageAreaHeight: 108
-        )
-        assert(collapsed == .empty)
-        let compact = makeMessagePanel(
-            messages: messages,
-            activeCount: 5,
-            mode: .stacked,
-            isBelowPet: false,
-            messageAreaHeight: 108
-        )
-        assert(compact.cardFrames.count == 1)
-        assert(compact.backplateFrames.count == 2)
-        assert(compact.moreCount == 2)
-        assert(compact.moreFrame != nil)
-        let representedCompact = makeMessagePanel(
-            messages: messages,
-            activeCount: 3,
-            mode: .stacked,
-            isBelowPet: false,
-            messageAreaHeight: 108
-        )
-        assert(representedCompact.backplateFrames.count == 2)
-        assert(representedCompact.moreFrame == nil)
-        let single = makeMessagePanel(
-            messages: Array(messages.prefix(1)),
-            activeCount: 1,
-            mode: .stacked,
-            isBelowPet: false,
-            messageAreaHeight: 108
-        )
-        assert(single.cardFrames.count == 1)
-        assert(single.backplateFrames.isEmpty)
-        assert(single.moreFrame == nil)
-        let expanded = makeMessagePanel(
-            messages: messages,
-            activeCount: 5,
-            mode: .expanded,
-            isBelowPet: false,
-            messageAreaHeight: 108
-        )
-        assert(expanded.cardFrames.count == messages.count)
-        assert(expanded.backplateFrames.isEmpty)
-        assert(expanded.moreCount == 0)
-        assert(expanded.moreFrame == nil)
-        assert(visualOrder(in: compact).first == visualOrder(in: expanded).first)
-        assert(visualOrder(in: expanded) == messages.map(\.threadId))
-        let compactBelow = makeMessagePanel(
-            messages: messages,
-            activeCount: 3,
-            mode: .stacked,
-            isBelowPet: true,
-            messageAreaHeight: 108
-        )
-        let expandedBelow = makeMessagePanel(
-            messages: messages,
-            activeCount: 3,
-            mode: .expanded,
-            isBelowPet: true,
-            messageAreaHeight: 108
-        )
-        assert(visualOrder(in: compactBelow).first == visualOrder(in: expandedBelow).first)
-        assert(visualOrder(in: expandedBelow) == messages.map(\.threadId))
+    static func backplate(front: CGRect, depth: Int) -> CGRect {
+        let depth = min(max(depth, 0), 2)
+        let scale = stackScales[depth]
+        let size = CGSize(width: front.width * scale, height: front.height * scale)
+        return CGRect(x: front.midX - size.width / 2,
+                      y: front.maxY + stackOffsets[depth] - size.height,
+                      width: size.width, height: size.height)
     }
-#endif
+}
+
+// A single wheel gesture changes the stack once; later events in the gesture are ignored.
+struct StackScrollGesture {
+    private var timestamp: TimeInterval = -.infinity
+    private var travel: CGFloat = 0
+    private var consumed = false
+    private var action: MessageStackMode?
+    mutating func update(delta: CGFloat, at time: TimeInterval, expandsUpward: Bool, mode: MessageStackMode, maxScrollOffset: CGFloat = 0) -> MessageStackMode? {
+        let directed = expandsUpward ? -delta : delta
+        if time - timestamp > 0.180 {
+            travel = 0; consumed = false
+            action = mode == .expanded ? (directed < 0 && maxScrollOffset == 0 ? .stacked : nil) : (directed > 0 ? .expanded : nil)
+        }
+        timestamp = time
+        if mode == .expanded && maxScrollOffset > 0 { action = nil }
+        guard !consumed, mode != .collapsed, let action else { return nil }
+        travel = max(0, travel + (action == .expanded ? directed : -directed))
+        guard travel >= 32 else { return nil }
+        consumed = true
+        return action
+    }
 }
 
 @MainActor
 final class PetMessagePanelView: NSView {
     var onDismissMessage: ((String) -> Void)?
     var onLayoutChanged: (() -> Void)?
-
-    private let messageAreaHeight: CGFloat
+    var onReplyEditorChanged: ((Bool) -> Void)?
+    var onReplyCaretPointChange: ((CGPoint?) -> Void)?
+    private let replyState = PetReplyState()
+    private var lastEditor: PetReplyState.Editor?
     private var messageStack = PetMessageStack()
-    private var stackMode: MessageStackMode = .stacked
+    private(set) var mode: MessageStackMode = .stacked
     private var isBelowPet = false
-    private var currentLayout = OpenPetsMessageLayout.empty
-    private lazy var hostingView = PassThroughHostingView(rootView: makeRootView(messages: [], layout: .empty, animatesLayout: false))
+    private var availableHeight: CGFloat = 235
+    private var availableWidth: CGFloat = CodexPetStyle.cardWidth
+    private var wheelGesture = StackScrollGesture()
+    private var interactiveCardFrames: [CGRect] = []
+    private var nestedScrollFrames: [CGRect] = []
+    private var measuredCardHeights: [String: CGFloat] = [:]
+    private lazy var hostingView = NSHostingView(rootView: makeRootView())
 
     var hasMessages: Bool { messageStack.activeCount > 0 }
-    var showsMessageCards: Bool { hasMessages && stackMode != .collapsed }
+    var showsMessageCards: Bool { hasMessages && mode != .collapsed }
     var activeMessageCount: Int { messageStack.activeCount }
     var highestIndicator: PetBubbleIndicator { messageStack.visibleMessages(limit: 1).first?.bubble.indicator ?? .none }
-    var mode: MessageStackMode { stackMode }
+    var isReplyVisible: Bool { replyState.editor != nil }
+    var contentHeight: CGFloat { showsMessageCards ? min(availableHeight, stackHeight) : 0 }
 
-    init(petSize: CGSize, messageAreaHeight: CGFloat = 108) {
-        self.messageAreaHeight = messageAreaHeight
+    private var stackHeight: CGFloat {
+        let messages = messageStack.visibleMessages()
+        let heights = messages.map(cardHeight)
+        guard let first = heights.first else { return 0 }
+        if mode == .stacked { return first + CodexPetStyle.stackOffsets[min(heights.count - 1, 2)] }
+        return CodexStackGeometry.contentHeight(heights)
+    }
+
+    private func cardHeight(_ message: PetMessage) -> CGFloat {
+        let isReplying = replyState.editor?.target == message.replyTarget
+        let minimum = CodexPetStyle.cardHeight(message.bubble) + (isReplying ? 50 : 0)
+        guard isReplying || message.bubble.hasRequestActions || message.bubble.errorMessage != nil else { return minimum }
+        return max(minimum, measuredCardHeights[message.id] ?? 0)
+    }
+
+    init(petSize: CGSize) {
+        availableHeight = max(0, 400 - petSize.height - 44)
         super.init(frame: .zero)
-#if DEBUG
-        MessageStackMode.assertInteractionButtonTransitions()
-        PetMessageStack.assertPriorityOrdering()
-        OpenPetsMessageLayout.assertStackingBehavior()
-#endif
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
         addSubview(hostingView)
-#if DEBUG
-        assertHiddenStateSurvivesBubbleUpdate()
-        assertStackModeBehavior()
-#endif
+        replyState.onChange = { [weak self] in self?.replyStateChanged() }
+    }
+    required init?(coder: NSCoder) { nil }
+
+    func closeReply() { replyState.close() }
+
+    func toggleReply(for target: PetReplyTarget) {
+        if replyState.editor?.target == target {
+            closeReply()
+        } else if mode == .expanded || (mode == .stacked && activeMessageCount == 1),
+                  messageStack.activeMessages.contains(where: { $0.replyTarget == target && $0.bubble.onReply != nil }) {
+            replyState.toggle(target)
+        }
     }
 
-    required init?(coder: NSCoder) { nil }
+    private func replyStateChanged() {
+        let editor = replyState.editor
+        let changedEditor = lastEditor?.id != editor?.id
+        if changedEditor {
+            // Remeasure the previous card without its editor.
+            if let oldTarget = lastEditor?.target { measuredCardHeights[oldTarget.threadId] = nil }
+            lastEditor = editor
+            onReplyCaretPointChange?(nil)
+        }
+        relayout()
+        if changedEditor { onReplyEditorChanged?(editor != nil) }
+    }
+
+    private func validateReply() {
+        guard let editor = replyState.editor else { return }
+        let visible = messageStack.visibleMessages(limit: mode == .expanded ? .max : mode == .stacked ? 1 : 0)
+        if !visible.contains(where: { $0.replyTarget == editor.target && $0.bubble.onReply != nil }) { closeReply() }
+    }
     override var isOpaque: Bool { false }
     override func layout() { super.layout(); hostingView.frame = bounds }
 
-    func updatePetSize(_ size: CGSize) {}
-
+    func setAvailableSize(_ size: CGSize) {
+        let height = max(0, size.height), width = max(0, size.width)
+        guard height != availableHeight || width != availableWidth else { return }
+        availableHeight = height
+        availableWidth = width
+        relayout(notify: false)
+    }
     func setIsBelowPet(_ value: Bool) {
         guard isBelowPet != value else { return }
         isBelowPet = value
-        relayoutMessages(notifyWindow: false, animatesLayout: false)
+        relayout(notify: false)
     }
-
     func setBubble(_ bubble: PetBubble, threadId: String) {
         messageStack.setBubble(bubble, threadId: threadId)
-        relayoutMessages()
+        validateReply()
+        relayout()
     }
-
     func clearBubble(threadId: String) {
         messageStack.clearBubble(threadId: threadId)
-        if messageStack.activeCount < 2, stackMode == .expanded { stackMode = .stacked }
-        if messageStack.activeCount == 0 { stackMode = .stacked }
-        relayoutMessages()
+        measuredCardHeights[threadId] = nil
+        if activeMessageCount == 0 || (activeMessageCount == 1 && mode == .expanded) { mode = .stacked }
+        validateReply()
+        relayout()
     }
-
-    private func relayoutMessages(notifyWindow: Bool = true, animatesLayout: Bool = true) {
-        let messages = messageStack.visibleMessages()
-        currentLayout = OpenPetsMessageLayout.makeMessagePanel(
-            messages: messages,
-            activeCount: messageStack.activeCount,
-            mode: stackMode,
-            isBelowPet: isBelowPet,
-            messageAreaHeight: messageAreaHeight
-        )
-        frame.size = currentLayout.containerSize
-        hostingView.rootView = makeRootView(messages: messages, layout: currentLayout, animatesLayout: animatesLayout)
-        hostingView.interactiveFrames = currentLayout.cardFrames
-            + currentLayout.backplateFrames
-            + (currentLayout.moreFrame.map { [$0] } ?? [])
-        hostingView.frame = bounds
-        if notifyWindow { onLayoutChanged?() }
-    }
-
-    private func makeRootView(messages: [PetMessage], layout: OpenPetsMessageLayout, animatesLayout: Bool) -> OpenPetsMessageView {
-        let canExpand = stackMode == .stacked && messageStack.activeCount > 1
-        return OpenPetsMessageView(
-            messages: messages,
-            layout: layout,
-            mode: stackMode,
-            messageAreaHeight: messageAreaHeight,
-            animatesLayout: animatesLayout,
-            onDismiss: { [weak self] in self?.onDismissMessage?($0) },
-            onExpand: canExpand ? { [weak self] in self?.expandStack() } : nil
-        )
-    }
-
     func advanceStackModeFromInteractionButton() {
-        guard messageStack.activeCount > 0 else { return }
-        stackMode = stackMode.afterInteractionButton
-        relayoutMessages()
+        guard hasMessages else { return }
+        mode = mode.afterInteractionButton
+        validateReply()
+        relayout()
     }
-
-    private func expandStack() {
-        guard stackMode == .stacked, messageStack.activeCount > 1 else { return }
-        stackMode = .expanded
-        relayoutMessages()
+    func expandStack() {
+        guard mode == .stacked, activeMessageCount > 1 else { return }
+        mode = .expanded
+        relayout()
     }
-
-#if DEBUG
-    private func assertHiddenStateSurvivesBubbleUpdate() {
-        stackMode = .collapsed
-        setBubble(PetBubble(title: "debug", indicator: .working), threadId: "debug-hidden")
-        assert(stackMode == .collapsed && !showsMessageCards)
-        messageStack.clearBubble(threadId: "debug-hidden")
-        stackMode = .stacked
-        relayoutMessages(notifyWindow: false, animatesLayout: false)
+    func handleScroll(_ event: NSEvent) -> Bool {
+        guard activeMessageCount > 1, !event.modifierFlags.contains(.control),
+              abs(event.scrollingDeltaX) < abs(event.scrollingDeltaY) else { return false }
+        let local = convert(event.locationInWindow, from: nil)
+        let point = CGPoint(x: local.x, y: bounds.height - local.y)
+        guard !nestedScrollFrames.contains(where: { $0.contains(point) }),
+              !(mode == .stacked && stackHeight > availableHeight) else { return false }
+        // AppKit is y-up; non-precise deltas are lines (the source's line-mode scale is 16).
+        let delta = -event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 1 : 16)
+        if let next = wheelGesture.update(delta: delta, at: event.timestamp, expandsUpward: !isBelowPet, mode: mode,
+                                          maxScrollOffset: max(0, stackHeight - availableHeight)) {
+            mode = next
+            validateReply()
+            relayout()
+            return true
+        }
+        return mode == .stacked
     }
-
-    private func assertStackModeBehavior() {
-        setBubble(PetBubble(title: "first", indicator: .working), threadId: "debug-first")
-        expandStack()
-        assert(stackMode == .stacked)
-        setBubble(PetBubble(title: "second", indicator: .working), threadId: "debug-second")
-        expandStack()
-        assert(stackMode == .expanded)
-        clearBubble(threadId: "debug-second")
-        assert(stackMode == .stacked)
-        clearBubble(threadId: "debug-first")
+    func containsInteractivePoint(_ point: NSPoint) -> Bool {
+        guard showsMessageCards, bounds.contains(point) else { return false }
+        for rect in interactiveCardFrames {
+            let frame = CGRect(x: rect.minX, y: bounds.height - rect.maxY, width: rect.width, height: rect.height)
+            if Self.cardContains(point, frame: frame) { return true }
+            if mode == .stacked {
+                for depth in 1..<min(activeMessageCount, 3) {
+                    let plate = CodexPetStyle.backplate(front: rect, depth: depth)
+                    let plateFrame = CGRect(x: plate.minX, y: bounds.height - plate.maxY, width: plate.width, height: plate.height)
+                    if NSBezierPath(roundedRect: plateFrame, xRadius: 32, yRadius: 32).contains(point) { return true }
+                }
+            }
+        }
+        return false
     }
-#endif
+    static func cardContains(_ point: NSPoint, frame: CGRect) -> Bool {
+        let closeCenter = NSPoint(x: frame.minX + 10, y: frame.maxY - 6)
+        return hypot(point.x - closeCenter.x, point.y - closeCenter.y) <= 10
+            || NSBezierPath(roundedRect: frame, xRadius: 32, yRadius: 32).contains(point)
+    }
+    private func relayout(notify: Bool = true) {
+        frame.size = showsMessageCards
+            ? CGSize(width: availableWidth + 2 * CodexPetStyle.shadowOutset,
+                     height: contentHeight + 2 * CodexPetStyle.shadowOutset) : .zero
+        hostingView.rootView = makeRootView()
+        hostingView.frame = bounds
+        if notify { onLayoutChanged?() }
+    }
+    private func makeRootView() -> CodexMessageView {
+        let messages = messageStack.visibleMessages()
+        let reply = replyState.editor
+        return CodexMessageView(messages: messages, heights: messages.map(cardHeight), mode: mode,
+                         width: availableWidth, height: contentHeight, stackHeight: stackHeight,
+                         reply: reply, replyState: replyState,
+                         onToggleReply: { [weak self] in self?.toggleReply(for: $0) },
+                         onReplyCaret: { [weak self] in self?.onReplyCaretPointChange?($0) },
+                         onDismiss: { [weak self] in self?.onDismissMessage?($0) },
+                         onExpand: { [weak self] in self?.expandStack() },
+                         onFramesChanged: { [weak self] in self?.interactiveCardFrames = $0 },
+                         onNestedScrollFramesChanged: { [weak self] in self?.nestedScrollFrames = $0 },
+                         onHeightsChanged: { [weak self] heights in
+                            DispatchQueue.main.async { [weak self] in
+                                guard let self, replyState.editor?.id == reply?.id else { return }
+                                let current = messageStack.visibleMessages()
+                                let previous = current.map(cardHeight)
+                                for message in current where messages.contains(where: { $0.replyTarget == message.replyTarget }) {
+                                    if let height = heights[message.id] { measuredCardHeights[message.id] = height }
+                                }
+                                if previous != current.map(cardHeight) { relayout() }
+                            }
+                         })
+    }
 }
 
-private final class PassThroughHostingView: NSHostingView<OpenPetsMessageView> {
-    var interactiveFrames: [CGRect] = []
+private struct CardFramesKey: PreferenceKey {
+    static let defaultValue: [CGRect] = []
+    static func reduce(value: inout [CGRect], nextValue: () -> [CGRect]) { value += nextValue() }
+}
 
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        guard interactiveFrames.contains(where: { $0.contains(point) }) else { return nil }
-        return super.hitTest(point)
+private struct NestedScrollFramesKey: PreferenceKey {
+    static let defaultValue: [CGRect] = []
+    static func reduce(value: inout [CGRect], nextValue: () -> [CGRect]) { value += nextValue() }
+}
+
+private struct CardHeightsKey: PreferenceKey {
+    static let defaultValue: [String: CGFloat] = [:]
+    static func reduce(value: inout [String: CGFloat], nextValue: () -> [String: CGFloat]) {
+        value.merge(nextValue()) { _, new in new }
     }
 }
 
-private struct OpenPetsMessageView: View {
+private struct CodexMessageView: View {
     let messages: [PetMessage]
-    let layout: OpenPetsMessageLayout
+    let heights: [CGFloat]
     let mode: MessageStackMode
-    let messageAreaHeight: CGFloat
-    let animatesLayout: Bool
+    let width: CGFloat
+    let height: CGFloat
+    let stackHeight: CGFloat
+    let reply: PetReplyState.Editor?
+    let replyState: PetReplyState
+    let onToggleReply: (PetReplyTarget) -> Void
+    let onReplyCaret: (CGPoint?) -> Void
     let onDismiss: (String) -> Void
-    let onExpand: (() -> Void)?
-    @Environment(\.colorScheme) private var colorScheme
+    let onExpand: () -> Void
+    let onFramesChanged: ([CGRect]) -> Void
+    let onNestedScrollFramesChanged: ([CGRect]) -> Void
+    let onHeightsChanged: ([String: CGFloat]) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        ZStack(alignment: .topLeading) {
-            ForEach(Array(layout.backplateFrames.enumerated()), id: \.offset) { level, frame in
-                Color.clear
-                    .frame(
-                        width: frame.width - OpenPetsMessageLayout.cardOutset * 2,
-                        height: frame.height - OpenPetsMessageLayout.cardOutset * 2
-                    )
-                    .codexGlass(
-                        in: RoundedRectangle(cornerRadius: OpenPetsMessageLayout.cornerRadius, style: .continuous),
-                        isDark: colorScheme == .dark
-                    )
-                    .opacity(level == 0 ? 0.56 : 0.78)
-                    .padding(OpenPetsMessageLayout.cardOutset)
-                    .contentShape(Rectangle())
-                    .onTapGesture { onExpand?() }
-                    .transition(.identity)
-                    .position(position(for: frame))
+        let frames = CodexStackGeometry.frames(heights: heights, width: width,
+                                               expanded: mode == .expanded, viewportHeight: height)
+        let isStacked = mode == .stacked && messages.count > 1
+        ScrollView(.vertical, showsIndicators: false) {
+            ZStack(alignment: .topLeading) {
+                ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
+                    let rect = frames[index]
+                    let foreground = mode == .expanded || index == 0
+                    CodexActivityCard(message: message, onDismiss: { onDismiss(message.threadId) },
+                        onActivate: isStacked ? onExpand : message.bubble.onActivate,
+                        presentationSize: rect.size, showsForeground: foreground,
+                        allowsHoverControls: !isStacked, reply: reply?.target == message.replyTarget ? reply : nil,
+                        replyState: replyState, onToggleReply: { onToggleReply(message.replyTarget) }, onReplyCaret: onReplyCaret)
+                        .id(message.bubble.turnKey)
+                        .background(GeometryReader { geometry in
+                            Color.clear.preference(key: CardFramesKey.self,
+                                value: foreground ? [geometry.frame(in: .named("message-panel"))] : [])
+                        })
+                        .overlay {
+                            if !foreground {
+                                Color.clear.contentShape(RoundedRectangle(cornerRadius: 32))
+                                    .onTapGesture(perform: onExpand)
+                            }
+                        }
+                        .position(x: rect.midX, y: rect.midY)
+                        .opacity(mode == .expanded || index < 3 ? 1 : 0)
+                        .allowsHitTesting(mode == .expanded || index < 3)
+                        .accessibilityHidden(!foreground)
+                        .zIndex(Double(messages.count - index))
+                }
             }
-            ForEach(Array(zip(messages, layout.cardFrames)), id: \.0.threadId) { message, frame in
-                OpenPetsDismissibleBubbleView(
-                    message: message,
-                    presentation: mode == .expanded ? .expanded : .stacked,
-                    messageAreaHeight: messageAreaHeight,
-                    onDismiss: onDismiss,
-                    onTap: onExpand ?? { message.bubble.onActivate?() }
-                )
-                .transition(.identity)
-                .position(position(for: frame))
-            }
-            if let frame = layout.moreFrame, layout.moreCount > 0 {
-                Text("+\(layout.moreCount) more")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .frame(
-                        width: frame.width - OpenPetsMessageLayout.moreOutset * 2,
-                        height: frame.height - OpenPetsMessageLayout.moreOutset * 2
-                    )
-                    .codexGlass(in: Capsule(), isDark: colorScheme == .dark)
-                    .padding(OpenPetsMessageLayout.moreOutset)
-                    .contentShape(Rectangle())
-                    .onTapGesture { onExpand?() }
-                    .transition(.identity)
-                    .position(position(for: frame))
-            }
+            .frame(width: width, height: stackHeight, alignment: .topLeading)
+            .padding(CodexPetStyle.shadowOutset)
         }
-        .frame(width: layout.containerSize.width, height: layout.containerSize.height, alignment: .topLeading)
-        .animation(layoutAnimation, value: layout)
+        .frame(width: width + 2 * CodexPetStyle.shadowOutset, height: height + 2 * CodexPetStyle.shadowOutset)
+        .coordinateSpace(name: "message-panel")
+        .onPreferenceChange(CardFramesKey.self, perform: onFramesChanged)
+        .onPreferenceChange(NestedScrollFramesKey.self, perform: onNestedScrollFramesChanged)
+        .onPreferenceChange(CardHeightsKey.self, perform: onHeightsChanged)
+        .animation(reduceMotion ? nil : CodexPetStyle.spring, value: mode)
     }
-
-    private func position(for frame: CGRect) -> CGPoint {
-        CGPoint(x: frame.midX, y: layout.containerSize.height - frame.midY)
-    }
-
-    private var layoutAnimation: Animation? {
-        animatesLayout && !reduceMotion
-            ? .timingCurve(0.4, 0, 0.6, 1, duration: 0.22)
-            : nil
-    }
-
 }
 
-private struct OpenPetsDismissibleBubbleView: View {
+private struct CodexActivityCard: View {
+    private enum Focus: Hashable { case body, reply, dismiss, expansion, action(String) }
     let message: PetMessage
-    let presentation: OpenPetsBubbleContentView.Presentation
-    let messageAreaHeight: CGFloat
-    let onDismiss: (String) -> Void
-    let onTap: () -> Void
+    let onDismiss: () -> Void
+    let onActivate: (() -> Void)?
+    let presentationSize: CGSize
+    let showsForeground: Bool
+    let allowsHoverControls: Bool
+    let reply: PetReplyState.Editor?
+    let replyState: PetReplyState
+    let onToggleReply: () -> Void
+    let onReplyCaret: (CGPoint?) -> Void
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
+    @State private var requestExpanded = false
+    @State private var requestDetailHeight: CGFloat = 16
+    @State private var replyEditorHeight: CGFloat = 20
+    @FocusState private var focus: Focus?
+    private var palette: CodexPalette { CodexPalette(isDark: colorScheme == .dark) }
+    private var bubble: PetBubble { message.bubble }
+    private var controlsEngaged: Bool { isHovered || focus != nil || reply != nil }
+    private var showsReplyControl: Bool { bubble.onReply != nil && (reply != nil || allowsHoverControls && controlsEngaged) }
+    private var hoverActions: [PetBubbleAction] {
+        allowsHoverControls && controlsEngaged && bubble.actionsRequireHover ? Array(bubble.actions.prefix(2)) : []
+    }
+    private var showsRequestToggle: Bool {
+        bubble.hasRequestActions && bubble.detail?.isEmpty == false && (requestExpanded || requestDetailHeight > 62)
+    }
+    private var controlCount: Int { (showsReplyControl ? 1 : 0) + hoverActions.count }
 
     var body: some View {
-        OpenPetsBubbleContentView(
-            bubble: message.bubble,
-            presentation: presentation,
-            messageAreaHeight: messageAreaHeight,
-            showsHoverActions: isHovered
-        )
-        .padding(OpenPetsMessageLayout.cardOutset)
-        .contentShape(RoundedRectangle(cornerRadius: OpenPetsMessageLayout.cornerRadius, style: .continuous))
-        .onTapGesture(perform: onTap)
+        Group {
+            if showsForeground {
+                VStack(alignment: .leading, spacing: 0) {
+                    header
+                    if bubble.hasRequestActions { requestBody }
+                    if let errorMessage = bubble.errorMessage {
+                        errorText(errorMessage).padding(.horizontal, 16).padding(.bottom, 12)
+                    }
+                    if let reply {
+                        replyComposer(reply).id(reply.id)
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .background(GeometryReader { geometry in
+                    Color.clear.preference(key: CardHeightsKey.self, value: [message.id: ceil(geometry.size.height)])
+                })
+            }
+        }
+        .foregroundStyle(palette.foreground)
+        .frame(width: presentationSize.width, height: presentationSize.height, alignment: .top)
+        .codexGlass(in: RoundedRectangle(cornerRadius: CodexPetStyle.cornerRadius, style: .circular), isDark: colorScheme == .dark)
+        .overlay(alignment: .topTrailing) {
+            if showsForeground {
+                HStack(spacing: 8) {
+                    if showsRequestToggle {
+                        Button {
+                            requestExpanded.toggle()
+                        } label: {
+                            CodexIcon(glyph: .chevron, size: 20)
+                                .rotationEffect(.degrees(requestExpanded ? 0 : -90))
+                                .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .focused($focus, equals: .expansion)
+                        .accessibilityLabel(requestExpanded ? "Collapse request" : "Expand request")
+                        .help(requestExpanded ? "Collapse request" : "Expand request")
+                    }
+                    if showsReplyControl {
+                        CodexHoverButton(glyph: .reply, label: "Reply to \(bubble.title)", action: onToggleReply)
+                            .focused($focus, equals: .reply)
+                        .accessibilityAddTraits(reply == nil ? [] : .isSelected)
+                    }
+                    ForEach(hoverActions) { action in
+                        CodexHoverButton(glyph: .stop, label: action.label) {
+                            replyState.close()
+                            action.handler()
+                        }
+                        .focused($focus, equals: .action(action.id))
+                        .disabled(bubble.isPerformingAction)
+                    }
+                }.padding(.top, 12).padding(.trailing, 16)
+            }
+        }
         .overlay(alignment: .topLeading) {
-            if isHovered {
-                OpenPetsHoverButton(
-                    symbol: "xmark",
-                    accessibilityLabel: "Dismiss \(message.bubble.title)",
-                    size: 20,
-                    action: { onDismiss(message.threadId) }
-                )
-                .offset(x: 2, y: 2)
-                .transition(.offset(x: -6).combined(with: .opacity))
+            if showsForeground && controlsEngaged {
+                CodexHoverButton(glyph: .dismiss, label: "Dismiss \(bubble.title)", size: 20, action: onDismiss)
+                    .focused($focus, equals: .dismiss)
+                    .offset(x: 0, y: -4)
             }
         }
-        .onHover { hovering in withAnimation(.easeOut(duration: 0.16)) { isHovered = hovering } }
-    }
-}
-
-struct OpenPetsBubbleContentView: View {
-    enum Presentation { case stacked, expanded }
-
-    let bubble: PetBubble
-    var presentation: Presentation = .stacked
-    var messageAreaHeight: CGFloat = 108
-    var showsHoverActions = true
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        bubbleContent
-            .overlay(alignment: .trailing) {
-                if bubble.actionsRequireHover, showsHoverActions, hoverControlCount > 0 {
-                    hoverActionRow.padding(.trailing, 14)
-                }
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if !bubble.actionsRequireHover, !bubble.actions.isEmpty {
-                    permissionActionRow(bubble.actions).padding(.trailing, 10).padding(.bottom, 5)
-                }
-            }
-            .frame(width: bubbleSize.width, height: bubbleSize.height)
-            .animation(.easeOut(duration: 0.16), value: showsHoverActions)
+        .onHover { isHovered = $0 }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: isHovered)
     }
 
-    private var bubbleSize: CGSize {
-        Self.size(
-            for: bubble,
-            presentation: presentation,
-            maxWidth: presentation == .expanded ? OpenPetsMessageLayout.expandedCardWidth : OpenPetsMessageLayout.stackedCardWidth,
-            messageAreaHeight: messageAreaHeight
-        )
-    }
-
-    private var bubbleContent: some View {
-        HStack(alignment: .center, spacing: 8) {
-            messageText
-            Spacer(minLength: 0)
-            trailingContent
-        }
-        .padding(.leading, 18)
-        .padding(.trailing, 14)
-        .padding(.bottom, bubble.actionsRequireHover || bubble.actions.isEmpty ? 0 : 28)
-        .frame(width: bubbleSize.width, height: bubbleSize.height)
-        .codexGlass(
-            in: RoundedRectangle(cornerRadius: OpenPetsMessageLayout.cornerRadius, style: .continuous),
-            isDark: colorScheme == .dark
-        )
-    }
-
-    private var messageText: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text(bubble.title)
-                .font(.system(size: 14, weight: .semibold))
-                .lineLimit(1)
-                .truncationMode(.tail)
-            if let detail = bubble.detail, !detail.isEmpty {
-                Text(detail)
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .layoutPriority(1)
-    }
-
-    @ViewBuilder private var trailingContent: some View {
-        switch bubble.indicator {
-        case .none, .working:
-            EmptyView()
-        default:
-            indicator.frame(width: 24, height: 24)
-        }
-    }
-
-    private var hoverActionRow: some View {
-        HStack(spacing: 6) {
-            if let activate = bubble.onActivate {
-                OpenPetsHoverButton(symbol: "arrow.uturn.backward", accessibilityLabel: "Reply", action: activate)
-            }
-            ForEach(bubble.actions.prefix(2)) { action in
-                OpenPetsHoverButton(
-                    symbol: action.id == "stop" ? "stop.fill" : "ellipsis",
-                    accessibilityLabel: action.label,
-                    action: action.handler
-                )
-            }
-        }
-        .transition(.opacity)
-    }
-
-    private var hoverControlCount: Int {
-        (bubble.onActivate == nil ? 0 : 1) + min(bubble.actions.count, 2)
-    }
-
-    private func permissionActionRow(_ actions: [PetBubbleAction]) -> some View {
-        HStack(spacing: 6) {
-            ForEach(actions.prefix(3)) { action in
-                Button { action.handler() } label: {
-                    Text(action.label)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .lineLimit(1)
-                        .padding(.horizontal, 9)
-                        .frame(height: 22)
-                }
+    @ViewBuilder private var header: some View {
+        if let onActivate {
+            Button(action: onActivate) { headerContent }
                 .buttonStyle(.plain)
-                .foregroundStyle(action.tone == .danger ? Color.red : action.tone == .primary ? Color.accentColor : Color.primary)
-                .codexGlass(in: Capsule(), isDark: colorScheme == .dark)
+                .focused($focus, equals: .body)
+                .accessibilityLabel([bubble.title, bubble.detail].compactMap { $0 }.joined(separator: ", "))
+        } else {
+            headerContent
+        }
+    }
+
+    private var headerContent: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let detail = bubble.detail, !bubble.hasRequestActions, bubble.actionsRequireHover,
+               bubble.title.utf16.count <= 20, detail.utf16.count > 40 {
+                (Text(bubble.title).bold() + Text(" • ").foregroundColor(palette.secondary) + Text(detail).foregroundColor(palette.secondary))
+                    .font(.system(size: 13)).lineLimit(2)
+                    .modifier(ActivityShimmer(isLoading: bubble.indicator == .working))
+            } else {
+                HStack(spacing: 4) {
+                    statusIcon
+                    Text(bubble.title).font(.system(size: 13, weight: .bold)).lineLimit(1)
+                }.frame(height: 16, alignment: .leading)
+                if let detail = bubble.detail, !detail.isEmpty, !bubble.hasRequestActions {
+                    Text(detail).font(.system(size: 13)).foregroundStyle(palette.secondary)
+                        .lineLimit(1).frame(height: 16, alignment: .leading)
+                        .modifier(ActivityShimmer(isLoading: bubble.indicator == .working))
+                }
             }
         }
-    }
-
-    static func size(
-        for bubble: PetBubble,
-        presentation: Presentation = .stacked,
-        maxWidth: CGFloat = OpenPetsMessageLayout.stackedCardWidth,
-        messageAreaHeight: CGFloat = 108
-    ) -> CGSize {
-        let titleFont = NSFont.systemFont(ofSize: 14, weight: .semibold)
-        let detailFont = NSFont.systemFont(ofSize: 13)
-        let titleWidth = ceil(NSString(string: bubble.title).size(withAttributes: [.font: titleFont]).width)
-        let detailWidth = bubble.detail.map { ceil(NSString(string: $0).size(withAttributes: [.font: detailFont]).width) } ?? 0
-        let contentWidth = max(titleWidth, detailWidth)
-        let indicatorWidth: CGFloat = switch bubble.indicator {
-        case .none, .working: 0
-        default: 34
+        .frame(maxWidth: .infinity, minHeight: bubble.hasRequestActions ? 16 : 32, alignment: .leading)
+        .padding(.trailing, showsRequestToggle ? 38 : 0)
+        .mask(alignment: .leading) {
+            if controlCount > 0 {
+                HStack(spacing: 0) {
+                    Rectangle()
+                    LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing).frame(width: 64)
+                    Color.clear.frame(width: CGFloat(controlCount) * 40 - 4)
+                }
+            } else { Rectangle() }
         }
-        let width = min(maxWidth, max(220, contentWidth + 32 + indicatorWidth))
-        var height: CGFloat = detailWidth > 0 ? 54 : 46
-        if !bubble.actions.isEmpty && !bubble.actionsRequireHover { height += 28 }
-        return CGSize(width: width, height: min(messageAreaHeight, height))
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, bubble.hasRequestActions ? 0 : 12)
+        .contentShape(Rectangle())
     }
 
-    @ViewBuilder private var indicator: some View {
+    private var requestBody: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let detail = bubble.detail, !detail.isEmpty {
+                ScrollView(.vertical, showsIndicators: requestExpanded) {
+                    Text(detail)
+                        .font(.system(size: 13)).foregroundStyle(palette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(GeometryReader { geometry in
+                            Color.clear.preference(key: RequestDetailHeightKey.self, value: ceil(geometry.size.height))
+                        })
+                        .contentShape(Rectangle())
+                        .onTapGesture { onActivate?() }
+                }
+                .scrollDisabled(!requestExpanded)
+                .frame(height: min(requestExpanded ? 180 : 62, requestDetailHeight))
+                .padding(.trailing, showsRequestToggle ? 38 : 0)
+                .background { NestedScrollRegion() }
+                .onPreferenceChange(RequestDetailHeightKey.self) { height in
+                    if height > 0 { requestDetailHeight = height }
+                }
+            }
+            RequestActionsLayout {
+                ForEach(bubble.actions.filter { $0.tone != .primary } + bubble.actions.filter { $0.tone == .primary }) { action in
+                    Button(action.label, action: action.handler)
+                        .font(.system(size: 12, weight: .medium))
+                        .buttonStyle(.bordered)
+                        .tint(action.tone == .danger ? palette.danger : action.tone == .primary ? .accentColor : .gray)
+                        .focused($focus, equals: .action(action.id))
+                        .disabled(bubble.isPerformingAction)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 12)
+    }
+
+    private func replyComposer(_ editor: PetReplyState.Editor) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            PetReplyEditor(title: bubble.title, draft: editor.draft,
+                isCurrent: { replyState.editor?.id == editor.id },
+                onDraft: { replyState.updateDraft($0, id: editor.id) },
+                onHeight: { replyEditorHeight = $0 },
+                onCaret: { if replyState.editor?.id == editor.id { onReplyCaret($0) } },
+                onSubmit: {
+                    if let send = bubble.onReply { replyState.submit(id: editor.id, send: send) }
+                },
+                onClose: { replyState.close(id: editor.id) })
+                .frame(height: replyEditorHeight)
+                .background { NestedScrollRegion() }
+            if editor.status == .error {
+                errorText("Unable to send reply. Press Return to retry.")
+            } else if editor.status == .submitting {
+                Text("Sending…").font(.system(size: 11)).foregroundStyle(palette.secondary)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(palette.hover, in: RoundedRectangle(cornerRadius: 24))
+        .padding(.horizontal, 14)
+        .padding(.bottom, 14)
+        .onDisappear { replyEditorHeight = 20 }
+    }
+
+    private func errorText(_ message: String) -> some View {
+        Text(message).font(.system(size: 11)).foregroundStyle(palette.danger)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private var statusIcon: some View {
         switch bubble.indicator {
-        case .none: EmptyView()
-        case .working: EmptyView()
-        case .waiting: statusIcon(color: .orange.opacity(0.82), symbol: "clock", size: 10)
-        case .review, .success: statusIcon(color: .green.opacity(0.84), symbol: "checkmark", size: 11)
-        case .attention: statusIcon(color: .red.opacity(0.82), symbol: "xmark", size: 10)
+        case .none, .working: EmptyView()
+        case .waiting, .attention:
+            CodexIcon(glyph: .warning).foregroundStyle(palette.danger)
+                .accessibilityLabel(bubble.indicator == .waiting ? "Needs input" : "Blocked")
+        case .review, .success:
+            CodexIcon(glyph: .check).foregroundStyle(palette.green).accessibilityLabel("Ready")
         }
-    }
-
-    private func statusIcon(color: Color, symbol: String, size: CGFloat) -> some View {
-        ZStack {
-            Circle().fill(color)
-            Image(systemName: symbol).font(.system(size: size, weight: .bold)).foregroundStyle(.white)
-        }
-        .frame(width: 24, height: 24)
     }
 }
 
-private struct OpenPetsHoverButton: View {
-    let symbol: String
-    let accessibilityLabel: String
-    var size: CGFloat = 30
+private struct RequestDetailHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+private struct NestedScrollRegion: View {
+    var body: some View {
+        GeometryReader { geometry in
+            Color.clear.preference(key: NestedScrollFramesKey.self, value: [geometry.frame(in: .named("message-panel"))])
+        }
+    }
+}
+
+private struct RequestActionsLayout: Layout {
+    private let gap: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? subviews.reduce(0) { $0 + $1.sizeThatFits(.unspecified).width + gap }
+        let rows = arrange(subviews, width: width)
+        return CGSize(width: width, height: rows.reduce(0) { $0 + $1.height } + CGFloat(max(0, rows.count - 1)) * gap)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var y = bounds.minY
+        var index = 0
+        for row in arrange(subviews, width: bounds.width) {
+            var x = bounds.maxX - row.width
+            for size in row.sizes {
+                subviews[index].place(at: CGPoint(x: x, y: y + (row.height - size.height) / 2), anchor: .topLeading,
+                                      proposal: ProposedViewSize(size))
+                x += size.width + gap
+                index += 1
+            }
+            y += row.height + gap
+        }
+    }
+
+    private func arrange(_ subviews: Subviews, width: CGFloat) -> [(width: CGFloat, height: CGFloat, sizes: [CGSize])] {
+        var rows: [(width: CGFloat, height: CGFloat, sizes: [CGSize])] = []
+        for view in subviews {
+            let ideal = view.sizeThatFits(.unspecified)
+            let size = ideal.width <= width ? ideal : view.sizeThatFits(.init(width: width, height: nil))
+            if let last = rows.indices.last, rows[last].width + gap + size.width <= width {
+                rows[last].width += gap + size.width
+                rows[last].height = max(rows[last].height, size.height)
+                rows[last].sizes.append(size)
+            } else {
+                rows.append((size.width, size.height, [size]))
+            }
+        }
+        return rows
+    }
+}
+
+private struct ActivityShimmer: ViewModifier {
+    let isLoading: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var startedAt = Date()
+    func body(content: Content) -> some View {
+        content.overlay {
+            if isLoading && !reduceMotion {
+                GeometryReader { geometry in
+                    TimelineView(.animation(minimumInterval: 2.0 / 48)) { context in
+                        let phase = max(0, context.date.timeIntervalSince(startedAt)).truncatingRemainder(dividingBy: 5)
+                        let progress = min(floor(phase / 2 * 48) / 48, 1)
+                        let contrast = (colorScheme == .dark ? Color.black : .white).opacity((colorScheme == .dark ? 71.0 : 92.0) / 255)
+                        LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: contrast, location: 0.4),
+                                               .init(color: contrast, location: 0.6), .init(color: .clear, location: 1)],
+                                       startPoint: .leading, endPoint: .trailing)
+                            .frame(width: geometry.size.width * 0.5)
+                            .offset(x: geometry.size.width * (-0.5 + progress * 1.75))
+                    }
+                }.mask(content).allowsHitTesting(false)
+            }
+        }
+        .onAppear { startedAt = Date() }
+        .onChange(of: isLoading) { if $0 { startedAt = Date() } }
+    }
+}
+
+struct CodexHoverButton: View {
+    let glyph: CodexGlyph
+    let label: String
+    var size: CGFloat = 32
     let action: () -> Void
     @Environment(\.colorScheme) private var colorScheme
-    @State private var isHovered = false
-
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovered = false
+    private var palette: CodexPalette { CodexPalette(isDark: colorScheme == .dark) }
+    private var fill: Color {
+        if glyph == .dismiss { return hovered ? palette.hover : (colorScheme == .dark ? Color(white: 32.0 / 255) : .white).opacity(0.9) }
+        if hovered { return CodexPalette.rgb(glyph == .stop ? (colorScheme == .dark ? 0x5d5d5d : 0x8f8f8f) : (colorScheme == .dark ? 0x767676 : 0xafafaf)) }
+        return CodexPalette.rgb(colorScheme == .dark ? 0x303030 : 0xe8e8e8)
+    }
     var body: some View {
         Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: size == 20 ? 9 : 12, weight: .semibold))
-                .foregroundStyle(isHovered ? Color.primary : Color.secondary)
-                .frame(width: size, height: size)
-                .contentShape(Circle())
-                .codexGlass(in: Circle(), isDark: colorScheme == .dark)
-                .overlay {
-                    Circle().fill(Color.primary.opacity(isHovered ? 0.12 : 0))
-                }
+            CodexIcon(glyph: glyph)
+                .foregroundStyle(glyph == .dismiss ? palette.foreground : hovered ? .white : CodexPalette.rgb(colorScheme == .dark ? 0xafafaf : 0x9f9f9f))
+                .frame(width: size, height: size).contentShape(Circle())
+                .background(fill, in: Circle())
         }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.12)) { isHovered = hovering }
-        }
-        .accessibilityLabel(accessibilityLabel)
+        .buttonStyle(CodexPressStyle(scalesOnPress: glyph == .dismiss && !reduceMotion))
+        .shadow(color: .black.opacity(glyph == .dismiss ? 0.05 : 0), radius: 1, x: 0, y: 1)
+        .onHover { hovered = $0 }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: hovered)
+        .accessibilityLabel(label)
+        .help(label)
+    }
+}
+
+private struct CodexPressStyle: ButtonStyle {
+    let scalesOnPress: Bool
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.scaleEffect(scalesOnPress && configuration.isPressed ? 0.95 : 1)
     }
 }
 
 extension View {
-    func codexGlass<S: Shape>(in shape: S, isDark: Bool) -> some View {
-        background(.ultraThinMaterial)
-            .background(
-                (isDark
-                    ? Color(red: 0.15, green: 0.13, blue: 0.12)
-                    : Color(red: 1.00, green: 0.975, blue: 0.94))
-                    .opacity(0.55)
-            )
-            .clipShape(shape)
-            .overlay(shape.stroke(Color.white.opacity(isDark ? 0.10 : 0.42), lineWidth: 0.5))
+    func codexGlass<S: Shape>(in shape: S, isDark: Bool, fill: Color? = nil) -> some View {
+        // Match Codex's CSS material. Public AppKit glass adapts to the wallpaper, while
+        // Codex requests non-adaptive glass through its internal native bridge.
+        background {
+            shape.fill(fill ?? (isDark ? Color(white: 32.0 / 255) : .white).opacity(230.0 / 255))
+                .overlay(shape.stroke(.white.opacity((isDark ? 31.0 : 38.0) / 255), lineWidth: 1))
+                .overlay {
+                    shape.stroke(.white.opacity(isDark ? 0.2 : 0.6), lineWidth: 1)
+                        .mask(LinearGradient(colors: [.black, .clear, .clear, .black.opacity(0.3)], startPoint: .top, endPoint: .bottom))
+                }
+                .shadow(color: .black.opacity(isDark ? 0.35 : 0.2), radius: 8, x: 0, y: 3)
+        }
     }
 }

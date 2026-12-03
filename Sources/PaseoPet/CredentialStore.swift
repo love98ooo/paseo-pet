@@ -17,6 +17,33 @@ enum CredentialStore {
         return password
     }
 
+    static func daemonAuthentication(port: String, environment: [String: String] = ProcessInfo.processInfo.environment) -> DaemonAuthentication? {
+        if let password = environment["PASEO_PASSWORD"]?.trimmingCharacters(in: .whitespacesAndNewlines), !password.isEmpty {
+            return .password(password)
+        }
+        let home = environment["PASEO_HOME"].map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".paseo", isDirectory: true)
+        if let token = loadLocalCredential(paseoHome: home, port: port) { return .localCredential(token) }
+        return loadPassword().map(DaemonAuthentication.password)
+    }
+
+    static func loadLocalCredential(paseoHome: URL, port: String) -> String? {
+        let credential = paseoHome.appendingPathComponent("local-credential")
+        let pidFile = paseoHome.appendingPathComponent("paseo.pid")
+        guard isSecureItem(at: credential, type: .typeRegular, permissions: 0o600),
+              isOwnedItem(at: pidFile, type: .typeRegular),
+              let pidData = try? Data(contentsOf: pidFile),
+              let pid = try? JSONSerialization.jsonObject(with: pidData) as? [String: Any],
+              let uid = pid["uid"] as? NSNumber, uid.uint32Value == getuid(),
+              let listen = pid["listen"] as? String,
+              let endpoint = URLComponents(string: "http://" + listen),
+              endpoint.port == Int(port),
+              let host = endpoint.host, ["localhost", "127.0.0.1", "0.0.0.0", "::", "::1", "[::]", "[::1]"].contains(host),
+              let text = try? String(contentsOf: credential, encoding: .utf8) else { return nil }
+        let token = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return token.isEmpty ? nil : token
+    }
+
     @discardableResult
     static func savePassword(_ password: String) -> Bool {
         guard !password.isEmpty else { return false }
